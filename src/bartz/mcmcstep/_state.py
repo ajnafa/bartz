@@ -100,6 +100,9 @@ class OutcomeType(Enum):
     binary = 'binary'
     """Binary outcome in {0, 1} with probit link."""
 
+    binomial = 'binomial'
+    """Success counts with a logit link, available through `bartz.Bart`."""
+
 
 T = TypeVar('T')
 
@@ -608,6 +611,11 @@ class State(Module):
     """Metadata and configurations for the MCMC step."""
 
     @property
+    def _multiplicities(self) -> UInt32[Array, ' n'] | None:
+        """Number of observations per column of X, or None for unit counts."""
+        return None
+
+    @property
     def has_chains(self) -> bool:
         """Whether non-constant attributes in the state carry an explicit chain axis."""
         return self.forest.has_chains
@@ -880,9 +888,15 @@ def parse_outcome_type(
 ) -> 'OutcomeType | list[OutcomeType]':
     """Normalize outcome_type to enum (or list of enums)."""
     if isinstance(outcome_type, Sequence) and not isinstance(outcome_type, str):
-        return [OutcomeType(t) for t in outcome_type]
+        outcome_type = [OutcomeType(t) for t in outcome_type]
     else:
-        return OutcomeType(outcome_type)
+        outcome_type = OutcomeType(outcome_type)
+    if outcome_type is OutcomeType.binomial or (
+        isinstance(outcome_type, list) and OutcomeType.binomial in outcome_type
+    ):
+        msg = 'For binomial regression, use Bart with trials'
+        raise ValueError(msg)
+    return outcome_type
 
 
 def parse_p_nonterminal(
@@ -1627,7 +1641,7 @@ def initial_resid(  # noqa: PLR0917, `_LazyArray` passes arguments by position
 def initial_affluence_tree(
     shape: tuple[int, ...],
     n: int,
-    min_points_per_decision_node: int | None,
+    min_points_per_decision_node: int | Integer[ArrayLike, ''] | None,
     max_split: UInt[Array, ' p'],
 ) -> Shaped[Array, '...']:
     """Create the initial value of `Forest.affluence_tree`."""

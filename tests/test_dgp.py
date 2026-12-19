@@ -1342,6 +1342,17 @@ class TestOutcomeType:
         dgp = gen_data(keys.pop(), **kw)
         assert dgp.params.outcome_type is OutcomeType.binary
 
+    @pytest.mark.parametrize(
+        'outcome_type', ['binomial', ('binary', 'binomial', 'binary')]
+    )
+    def test_reject_binomial(
+        self, keys: split, outcome_type: str | tuple[str, ...]
+    ) -> None:
+        """Prevent count outcomes from silently generating Gaussian data."""
+        kw: kwdict = dict(KWARGS, lambda_=0.5, outcome_type=outcome_type)
+        with pytest.raises(ValueError, match='binomial'):
+            gen_data(keys.pop(), **kw)
+
     def test_validation_tuple_wrong_length(self, keys: split) -> None:
         """A tuple whose length does not match `k` raises `ValueError`."""
         kw: kwdict = dict(KWARGS, lambda_=0.5, outcome_type=('continuous', 'binary'))

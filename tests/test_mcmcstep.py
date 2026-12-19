@@ -3746,6 +3746,17 @@ class TestMixedBinaryContinuous:
 
         tree.map_with_path(check_equal, scalar_state, sequence_state)
 
+    @pytest.mark.parametrize(
+        'outcome_type', ['binomial', ['binary', 'binomial', 'binary']]
+    )
+    def test_reject_binomial(
+        self, init_kwargs: dict, outcome_type: str | list[str]
+    ) -> None:
+        """The ordinary sampler has no trial counts for a binomial likelihood."""
+        kw: dict = dict(init_kwargs, outcome_type=outcome_type)
+        with pytest.raises(ValueError, match='binomial'):
+            init(**kw)
+
     def test_outcome_type_length_mismatch(self, init_kwargs: dict) -> None:
         """Check that mismatched outcome_type length raises."""
         init_kwargs.update(outcome_type=['binary'] * (self.k - 1))

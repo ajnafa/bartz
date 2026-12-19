@@ -29,6 +29,7 @@ from functools import partial
 
 from jax import numpy as jnp
 from jax import vmap
+from jax.ops import segment_sum
 from jaxtyping import Array, Bool, Float, Int32, Shaped, UInt, UInt32
 
 from bartz._jaxext import jit
@@ -80,8 +81,13 @@ def rebuild_derived_chain(state: StateT) -> StateT:
         size=max_num_leaves,
         data_sharded=False,
     )
+    multiplicities = state._multiplicities  # noqa: SLF001
     if forest.count_tree is None:
         count_tree = None
+    elif multiplicities is not None:
+        count_tree = vmap(
+            partial(segment_sum, multiplicities, num_segments=max_num_leaves)
+        )(leaf_indices)
     else:
         count_tree = vmap(partial(reduce, 1, dtype=jnp.uint32))(leaf_indices)
     if state.prec_scale is None:

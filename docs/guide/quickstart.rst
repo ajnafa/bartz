@@ -38,6 +38,54 @@ Import and use the `bartz.Bart` class:
 
 To help users coming from other BART packages, there is also a `bartz.BART.mc_gbart` interface mimicking the R package `BART3 <https://github.com/rsparapa/bnptools>`_, which is similar to many R BART implementations, and `bartz.stochtree.BARTModel` which imitates the new `stochtree` Python package.
 
+Grouped binomial data
+---------------------
+
+Suppose you plant seeds at four temperatures and record how many germinate at
+each temperature. With ``outcome_type='binomial'``, each column of the predictor
+array describes one group of trials with identical predictors. Pass the number
+of successes as the response and the total number of trials as ``trials``.
+Both must be one-dimensional arrays of integer counts. Each group needs at
+least one trial and can have anywhere from zero to all successes.
+
+.. code-block:: python
+
+    import numpy as np
+    from bartz import Bart
+
+    temperature = np.array([[10, 15, 20, 25]])
+    germinated = np.array([1, 6, 15, 9])
+    planted = np.array([10, 12, 18, 10])
+    fit = Bart(temperature, germinated, outcome_type='binomial', trials=planted)
+
+    new_temperature = np.array([[12, 22]])
+    probability = fit.predict(new_temperature, kind='mean')
+    interval = fit.predict(new_temperature, kind='mean_interval', level=0.9)
+
+The model predicts log odds. For each temperature, ``probability`` averages the
+success probability over posterior draws, and ``interval`` gives a 90% credible
+interval for that probability. For example, the estimated probability at 22
+degrees is about 0.82, so you would expect about 16 of 20 new seeds to
+germinate. Each ``'outcome_samples'`` draw represents one seed per temperature.
+
+To score predictions, supply individual outcomes. For example, suppose one new
+seed at 12 degrees failed to germinate and one at 22 degrees germinated.
+
+.. code-block:: python
+
+    observed = np.array([0, 1])
+    loss = fit.score(new_temperature, observed, kind='logloss', target='outcome')
+
+Binomial fits support ``'logloss'`` and ``'brier'`` with ``target='outcome'``.
+For a training response ``y`` of individual zeros and ones, pass
+``trials=np.ones_like(y)`` to fit a Bernoulli model with a logit link.
+``outcome_type='binary'`` uses a probit link.
+
+Tree updates work on groups, but Pólya–Gamma augmentation still draws one
+weight per trial, so memory use also depends on the total number of trials.
+Binomial fits use one data device and support a single response without
+missing values or ``error_scale``.
+
 Getting a GPU
 -------------
 

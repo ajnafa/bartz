@@ -2774,6 +2774,94 @@ class TestScore:
                 )
 
 
+class TestBinomialPredict:
+    """Check per-trial predictions and scores for grouped logit fits."""
+
+    x = numpy.array([[0, 1]])
+
+    @pytest.fixture
+    def fit(self, keys: split) -> Bart:
+        """Fit two groups with unequal trial counts."""
+        return Bart(
+            self.x,
+            numpy.array([1, 6]),
+            outcome_type='binomial',
+            trials=numpy.array([5, 9]),
+            seed=keys.pop(),
+            num_trees=2,
+            maxdepth=2,
+            num_chains=2,
+            num_chain_devices=1,
+            n_burn=2,
+            n_save=4,
+            precompute_predict_train=True,
+            pbar=False,
+            printevery=None,
+        )
+
+    def test_moments(self, fit: Bart, keys: split) -> None:
+        """Compare precomputed and new predictions to Bernoulli moments."""
+        latent = fit.predict(self.x, kind='latent_samples')
+        assert latent.shape == (fit.ndpost, 2)
+        p = special.expit(numpy.asarray(latent))
+        assert_close_matrices(fit.predict('train', kind='mean_samples'), p, rtol=1e-5)
+        mean = p.mean(0)
+        assert_close_matrices(fit.predict(self.x), mean, rtol=1e-5)
+        assert_close_matrices(
+            fit.predict('train', kind='cond_var_samples'), p * (1 - p), rtol=1e-5
+        )
+        assert_close_matrices(
+            fit.predict(self.x, kind='outcome_cov'), mean * (1 - mean), rtol=1e-5
+        )
+        key = keys.pop()
+        samples = fit.predict('train', kind='outcome_samples', key=random.clone(key))
+        assert_array_equal(samples, random.bernoulli(key, jnp.asarray(p)).astype(float))
+        assert numpy.isnan(
+            fit.predict(self.x, kind='outcome_interval', level=0.9)
+        ).all()
+        assert numpy.isnan(fit.get_error_sdev()).all()
+        with pytest.raises(ValueError, match='binomial'):
+            fit.get_latent_prec()
+        with pytest.raises(ValueError, match='error_scale'):
+            fit.predict(self.x, error_scale=jnp.ones(2))
+
+    def test_score(self, fit: Bart) -> None:
+        """Check both scores against the posterior mean probability."""
+        latent = numpy.asarray(fit.predict('train', kind='latent_samples'), float)
+        mean = special.expit(latent).mean(0)
+        truth = numpy.array([0, 1])
+        brier = numpy.square(mean - truth).mean()
+        loss = -numpy.log([1 - mean[0], mean[1]]).mean()
+        assert_allclose(fit.score(self.x, truth, kind='brier'), brier, rtol=1e-5)
+        assert_allclose(fit.score('train', truth, kind='logloss'), loss, rtol=1e-5)
+        score = jit(partial(fit.score, 'train', kind='logloss'))
+        assert_allclose(score(jnp.asarray(truth)), loss, rtol=1e-5)
+
+    def test_extreme_logits(self, fit: Bart) -> None:
+        """Evaluate log loss even where probabilities round to zero and one."""
+        trace = fit._main_trace
+        assert isinstance(trace, MainTraceWithTrainPred)
+        logits = jnp.broadcast_to(jnp.array([1000.0, -1000.0]), trace.train_pred.shape)
+        fit = tree_at(lambda b: b._main_trace.train_pred, fit, logits)
+        loss = fit.score('train', numpy.array([0, 1]), kind='logloss')
+        assert_allclose(loss, 1000.0, rtol=1e-6)
+
+    def test_score_errors(self, fit: Bart) -> None:
+        """Reject grouped counts and unsupported scoring options."""
+        for invalid in (2, -1, 0.1, 1 + 1e-10, numpy.nan):
+            with pytest.raises(ValueError, match='truth'):
+                fit.score('train', numpy.array([0, invalid]), kind='brier')
+        truth = numpy.array([1, 0])
+        with pytest.raises(ValueError, match='truth'):
+            fit.score('train', truth[:1], kind='logloss')
+        with pytest.raises(ValueError, match='binomial'):
+            fit.score('train', truth, kind='mlpd')
+        with pytest.raises(ValueError, match='target'):
+            fit.score('train', truth, kind='logloss', target='mean')
+        with pytest.raises(ValueError, match='error_scale'):
+            fit.score('train', truth, kind='brier', error_scale=jnp.ones(2))
+
+
 class TestPredict:
     """Tests of the kinds of `Bart.predict` that summarize the posterior."""
 

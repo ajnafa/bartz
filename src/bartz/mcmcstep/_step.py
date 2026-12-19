@@ -77,6 +77,7 @@ from bartz.mcmcstep._state import (
     DiagWishart,
     Forest,
     State,
+    StateT,
     StepConfig,
     Wishart,
     chol_with_gersh,
@@ -402,45 +403,8 @@ def accept_moves_parallel_stage(
     -------
     An object with all that could be done in parallel.
     """
-    # apply the prunes pending from the previous step to the leaf indices,
-    # then, where the new move is grow, modify the state like the move was
-    # accepted; update the related caches at the leaves involved in the moves
-    updated = update_leaf_indices_and_related_caches(state, moves)
-    state = replace(
-        state,
-        forest=replace(
-            state.forest,
-            var_tree=moves.var_tree,
-            leaf_indices=updated.leaf_indices,
-            leaf_tree=adapt_leaf_trees_to_grow_indices(state.forest.leaf_tree, moves),
-            count_tree=updated.count_tree,
-            prec_tree=updated.prec_tree,
-        ),
-    )
+    state, moves, updated = prepare_moves(state, moves)
     move_counts = updated.move_counts
-
-    # affluence of the nodes touched by each move: whether they would be
-    # growable as leaves (admissible rule + enough datapoints). The children
-    # must also lie within the heap, i.e. not be at the bottom level; the
-    # parent always does. These feed the transition ratio and the final
-    # `affluence_tree` update.
-    _, max_num_leaves = state.forest.var_tree.shape
-    lrt_affluent = (moves.lrt_nodes < max_num_leaves) & moves.lrt_growable
-    if state.forest.min_points_per_decision_node is not None:
-        assert move_counts is not None
-        lrt_affluent &= move_counts.lrt >= state.forest.min_points_per_decision_node
-    moves = replace(moves, lrt_affluent=lrt_affluent)
-
-    # veto grove move if new leaves don't have enough datapoints
-    if state.forest.min_points_per_leaf is not None:
-        assert move_counts is not None
-        moves = replace(
-            moves,
-            allowed=moves.allowed
-            & jnp.all(
-                move_counts.lrt[..., :2] >= state.forest.min_points_per_leaf, axis=-1
-            ),
-        )
 
     # the likelihood precision scale in each leaf is the number of datapoints
     # without error scales
@@ -453,19 +417,6 @@ def accept_moves_parallel_stage(
         parent_prec = updated.move_prec
     assert prec_trees is not None
     assert parent_prec is not None
-
-    # compute some missing information about moves
-    moves = complete_ratio(moves, state.forest.p_nonterminal)
-    save_ratios = state.forest.log_likelihood is not None
-    state = replace(
-        state,
-        forest=replace(
-            state.forest,
-            grow_prop_count=jnp.sum(moves.grow),
-            prune_prop_count=jnp.sum(moves.allowed & ~moves.grow),
-            log_trans_prior=moves.log_trans_prior_ratio if save_ratios else None,
-        ),
-    )
 
     # `prec_trees` and the per-leaf residual sums are in stored `prec_scale`
     # units, so their common `inv_sdev_unit ** 2` factor is folded into the
@@ -518,6 +469,67 @@ class LeafIndicesAndRelatedCaches(RelatedCaches):
     leaf_indices: UInt[Array, 'num_trees n']
     """The leaf indices in the deeper version of each tree (post-GROW,
     pre-PRUNE)."""
+
+
+@named_call
+def prepare_moves(
+    state: StateT, moves: Moves
+) -> tuple[StateT, Moves, LeafIndicesAndRelatedCaches]:
+    """Prepare the deeper partition, check eligibility and finish the proposal ratio."""
+    # apply the prunes pending from the previous step to the leaf indices,
+    # then, where the new move is grow, modify the state like the move was
+    # accepted; update the related caches at the leaves involved in the moves
+    updated = update_leaf_indices_and_related_caches(state, moves)
+    state = replace(
+        state,
+        forest=replace(
+            state.forest,
+            var_tree=moves.var_tree,
+            leaf_indices=updated.leaf_indices,
+            leaf_tree=adapt_leaf_trees_to_grow_indices(state.forest.leaf_tree, moves),
+            count_tree=updated.count_tree,
+            prec_tree=updated.prec_tree,
+        ),
+    )
+    move_counts = updated.move_counts
+
+    # affluence of the nodes touched by each move: whether they would be
+    # growable as leaves (admissible rule + enough datapoints). The children
+    # must also lie within the heap, i.e. not be at the bottom level; the
+    # parent always does. These feed the transition ratio and the final
+    # `affluence_tree` update.
+    _, max_num_leaves = state.forest.var_tree.shape
+    lrt_affluent = (moves.lrt_nodes < max_num_leaves) & moves.lrt_growable
+    if state.forest.min_points_per_decision_node is not None:
+        assert move_counts is not None
+        lrt_affluent &= move_counts.lrt >= state.forest.min_points_per_decision_node
+    moves = replace(moves, lrt_affluent=lrt_affluent)
+
+    # veto grove move if new leaves don't have enough datapoints
+    if state.forest.min_points_per_leaf is not None:
+        assert move_counts is not None
+        moves = replace(
+            moves,
+            allowed=moves.allowed
+            & jnp.all(
+                move_counts.lrt[..., :2] >= state.forest.min_points_per_leaf, axis=-1
+            ),
+        )
+
+    # compute some missing information about moves
+    moves = complete_ratio(moves, state.forest.p_nonterminal)
+    save_ratios = state.forest.log_likelihood is not None
+    state = replace(
+        state,
+        forest=replace(
+            state.forest,
+            grow_prop_count=jnp.sum(moves.grow),
+            prune_prop_count=jnp.sum(moves.allowed & ~moves.grow),
+            log_trans_prior=moves.log_trans_prior_ratio if save_ratios else None,
+        ),
+    )
+
+    return state, moves, updated
 
 
 class LeafIndicesInputs(Module):
@@ -593,7 +605,11 @@ def update_leaf_indices_and_related_caches(
                 caches.count_tree, xs.to_prune, xs.move_node
             )
             count_tree, move_counts = compute_count_trees(
-                count_tree, leaf_indices, xs.moves, state.config
+                count_tree,
+                leaf_indices,
+                xs.moves,
+                state.config,
+                multiplicities=state._multiplicities,  # noqa: SLF001
             )
             caches = replace(caches, count_tree=count_tree, move_counts=move_counts)
 
@@ -789,6 +805,7 @@ def _compute_count_or_prec_trees(
     counts: Counts | None,
     *,
     config: StepConfig,
+    multiplicities: UInt32[Array, ' n'] | None = None,
 ) -> (
     tuple[UInt32[Array, 'num_trees max_num_leaves'], UInt32[Array, 'num_trees 3']]
     | tuple[Float32[Array, 'num_trees max_num_leaves'], Float32[Array, 'num_trees 3']]
@@ -810,15 +827,24 @@ def _compute_count_or_prec_trees(
         ]
     ):
         compute = vmap(
-            partial(_compute_count_or_prec_tree, config=config),
+            partial(
+                _compute_count_or_prec_tree,
+                config=config,
+                multiplicities=multiplicities,
+            ),
             in_axes=(None, 0, 0, 0, 0),
         )
         return compute(prec_scale, trees, leaf_indices, moves, counts)
 
     # the trees are batched on cpu to bound the temporaries of the reduction,
     # which the popcount count does not produce
-    popcount = prec_scale is None and isinstance(
-        config.count_reduction_config, PopcountReduction | AutoOneHotOrPopcountReduction
+    popcount = (
+        prec_scale is None
+        and multiplicities is None
+        and isinstance(
+            config.count_reduction_config,
+            PopcountReduction | AutoOneHotOrPopcountReduction,
+        )
     )
     if config.prec_count_num_trees is None or popcount:
         return all_trees()
@@ -841,7 +867,13 @@ def _compute_count_or_prec_trees(
     ):
         tree, leaf_indices, moves, counts = args
         return _compute_count_or_prec_tree(
-            prec_scale, tree, leaf_indices, moves, counts, config=config
+            prec_scale,
+            tree,
+            leaf_indices,
+            moves,
+            counts,
+            config=config,
+            multiplicities=multiplicities,
         )
 
     def tree_batches() -> (
@@ -876,6 +908,7 @@ def _compute_count_or_prec_tree(
     counts: Counts | None,
     *,
     config: StepConfig,
+    multiplicities: UInt32[Array, ' n'] | None = None,
 ) -> (
     tuple[UInt32[Array, ' max_num_leaves'], UInt32[Array, ' 3']]
     | tuple[Float32[Array, ' max_num_leaves'], Float32[Array, ' 3']]
@@ -897,14 +930,17 @@ def _compute_count_or_prec_tree(
     if prec_scale is None:
         # count only the right child and derive the left one. This is exact in
         # integers, and the one-bin reduction fuses better than a two-bin one.
-        right_count = config.count_reduction_config._reduce(  # noqa: SLF001
-            1,
-            leaf_indices,
-            size=max_num_leaves,
-            subset=right[None],
-            dtype=jnp.uint32,
-            data_sharded=config.data_sharded,
-        ).squeeze(-1)
+        if multiplicities is None:
+            right_count = config.count_reduction_config._reduce(  # noqa: SLF001
+                1,
+                leaf_indices,
+                size=max_num_leaves,
+                subset=right[None],
+                dtype=jnp.uint32,
+                data_sharded=config.data_sharded,
+            ).squeeze(-1)
+        else:
+            right_count = jnp.sum(multiplicities, where=leaf_indices == right)
         lr = jnp.stack([cached_total - right_count, right_count])
         total = cached_total
 
@@ -1006,6 +1042,8 @@ def compute_count_trees(
     leaf_indices: UInt[Array, 'num_trees n'],
     moves: Moves,
     config: StepConfig,
+    *,
+    multiplicities: UInt32[Array, ' n'] | None = None,
 ) -> tuple[UInt32[Array, 'num_trees max_num_leaves'], Counts]:
     """
     Update the cached number of datapoints per leaf at the moves' nodes.
@@ -1022,6 +1060,8 @@ def compute_count_trees(
         The proposed moves, see `propose_moves`.
     config
         The MCMC configuration.
+    multiplicities
+        Number of observations per column of X, or None for unit counts.
 
     Returns
     -------
@@ -1032,7 +1072,13 @@ def compute_count_trees(
         moves.
     """
     count_trees, lrt = _compute_count_or_prec_trees(
-        None, count_trees, leaf_indices, moves, None, config=config
+        None,
+        count_trees,
+        leaf_indices,
+        moves,
+        None,
+        config=config,
+        multiplicities=multiplicities,
     )
     return count_trees, Counts(lrt=lrt)
 

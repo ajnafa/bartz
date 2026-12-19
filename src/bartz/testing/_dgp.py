@@ -270,6 +270,7 @@ def generate_outcome(
     elif outcome_type is OutcomeType.binary:
         y = (z > 0).astype(z.dtype)
     else:
+        assert isinstance(outcome_type, tuple)
         binary_mask = jnp.array([t is OutcomeType.binary for t in outcome_type])
         y = jnp.where(binary_mask[:, None], (z > 0).astype(z.dtype), z)
     return z, y
@@ -322,9 +323,12 @@ def parse_outcome_type(
         if len(types) != k:
             msg = f'outcome_type has length {len(types)} but k={k}'
             raise ValueError(msg)
-        return types[0] if len(set(types)) == 1 else types
     else:
-        return OutcomeType(outcome_type)
+        types = (OutcomeType(outcome_type),)
+    if OutcomeType.binomial in types:
+        msg = 'gen_params does not support binomial outcomes'
+        raise ValueError(msg)
+    return types[0] if len(set(types)) == 1 else types
 
 
 class Params(Module):

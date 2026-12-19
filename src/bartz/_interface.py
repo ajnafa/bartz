@@ -42,13 +42,13 @@ import jax
 import jax.numpy as jnp
 from equinox import Module, error_if, field, tree_at
 from jax import Device, debug_nans, device_put, lax, make_mesh, random, tree, vmap
-from jax.nn import logmeanexp, softmax
+from jax.nn import log_sigmoid, logmeanexp, sigmoid, softmax
 from jax.scipy.special import log_ndtr, ndtr, ndtri
 from jax.scipy.stats import norm
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from jax.typing import DTypeLike
 from jaxtyping import Array, Bool, Float, Float32, Int32, Key, Real, Shaped, UInt
-from numpy import ndarray
+from numpy import asarray, ndarray
 
 from bartz._jaxext import (
     equal_shards,
@@ -84,7 +84,14 @@ from bartz.mcmcloop import (
     run_mcmc,
 )
 from bartz.mcmcstep import DiagWishart, Forest, OutcomeType, Wishart, make_p_nonterminal
+from bartz.mcmcstep._augmented import AugmentedState, Link, augment, step_augmented
 from bartz.mcmcstep._axes import chain_vmap_axes, trace_sample_axes
+from bartz.mcmcstep._binomial import (
+    LOGIT_TAU_NUM,
+    BinomialCounts,
+    binomial_counts,
+    binomial_state,
+)
 from bartz.mcmcstep._state import (
     ArrayLike,
     FloatLike,
@@ -94,6 +101,7 @@ from bartz.mcmcstep._state import (
     inv_via_chol_with_gersh,
     leaf_partition_spec,
     outcome_target,
+    shard_state,
 )
 from bartz.mcmcstep._step import _logdet_from_chol, count_selectable
 from bartz.npz import serializable
@@ -124,7 +132,8 @@ class PredictKind(Enum):
 
     The latent sum of trees :math:`f_s`. On continuous components, it's the
     conditional mean of the outcome; on binary components, it's the probit of
-    the probability of 1, times the error scale.
+    the probability of 1, times the error scale. For a binomial outcome, it
+    is the log odds of success in one trial.
     """
 
     latent_mean = 'latent_mean'
@@ -174,7 +183,8 @@ class PredictKind(Enum):
     The conditional mean of the outcome :math:`\mu_s`. On continuous
     components, it's `PredictKind.latent_samples`; on binary components, it's
     the probability of 1, :math:`\Phi(f_s / w)` with :math:`w` the error
-    scale.
+    scale. For a binomial outcome, it is the probability of success in one
+    trial, :math:`1 / (1 + \exp(-f_s))`.
     """
 
     mean = 'mean'
@@ -265,7 +275,7 @@ class PredictKind(Enum):
 
     Draws of the outcome from its conditional distribution in each posterior
     sample, i.e., a sample of the posterior predictive distribution. Requires
-    `key`.
+    `key`. For binomial models, each draw is one Bernoulli trial.
     """
 
     outcome_cov = 'outcome_cov'
@@ -283,7 +293,7 @@ class PredictKind(Enum):
     outcome_var = 'outcome_var'
     R"""Shape ``(k, m)``.
 
-    The diagonal of `PredictKind.outcome_cov`. On binary components, it's
+    The diagonal of `PredictKind.outcome_cov`. For binary and binomial outcomes, it's
     :math:`\bar \mu (1 - \bar \mu)`.
     """
 
@@ -294,7 +304,7 @@ class PredictKind(Enum):
     """
 
     outcome_interval = 'outcome_interval'
-    R"""Shape ``(2, k, m)``, NaN on binary components.
+    R"""Shape ``(2, k, m)``, NaN for binary and binomial outcomes.
 
     Equal-tailed interval with probability `level` of the posterior
     predictive distribution of the outcome, i.e., of the mixture of the
@@ -368,7 +378,8 @@ class ScoreKind(Enum):
     ``mlpd``, and ``logloss`` are available only for univariate outcomes, use
     their ``_joint`` or ``_marginal`` variants for multivariate outcomes. The
     kinds based on the density of the outcome (``loglik*``, ``lpd*``,
-    ``mlpd*``, ``logloss``) and ``brier`` require ``target='outcome'``.
+    ``mlpd*``, ``logloss``) and ``brier`` require ``target='outcome'``. Binomial
+    models support only ``logloss`` and ``brier`` on individual trials.
 
     In the formulas, :math:`s = 1, \ldots, S` indexes the posterior samples,
     :math:`i = 1, \ldots, m` the test points, and :math:`j = 1, \ldots, k` the
@@ -484,10 +495,11 @@ class ScoreKind(Enum):
     """
 
     logloss = 'logloss'
-    R"""Range [0, ∞), lower is better, scalar. Univariate binary only.
+    R"""Range [0, ∞), lower is better, scalar. Univariate binary or binomial.
 
     Log loss, or cross-entropy, of the predicted probabilities
-    ``predict(kind='mean')``. It's the negative of `ScoreKind.mlpd`.
+    ``predict(kind='mean')``. For binary outcomes, it's the negative of
+    `ScoreKind.mlpd`.
 
     .. math::
         -\frac1m \sum_{i=1}^m
@@ -533,7 +545,7 @@ class ScoreKind(Enum):
     components.
 
     Brier score, the `ScoreKind.mse` of the predicted probabilities of the
-    binary components.
+    binary components or individual binomial trials.
 
     .. math::
         \frac1m \sum_{i=1}^m \left(y_{ji} - \hat p_{ji}\right)^2,
@@ -719,14 +731,21 @@ class Bart(Module):
         `(n,)`. For multivariate regression, a 2D array of shape `(k, n)` where
         `k` is the number of response components, as introduced in [3]_. For
         binary regression, the convention is that non-zero values mean 1, zero
-        mean 0, like booleans.
+        mean 0, like booleans. For binomial regression, pass the integer
+        count of successes in each group, between zero and `trials` inclusive.
     outcome_type
         The type of regression. ``'continuous'`` for continuous regression,
-        ``'binary'`` for binary regression with probit link. For multivariate
-        regression, a scalar value applies to all components; alternatively, a
+        ``'binary'`` for binary regression with a probit link, or
+        ``'binomial'`` for univariate counts with a logit link. For multivariate
+        regression, a scalar value applies to all components. A
         sequence of per-component types (e.g., ``['binary', 'continuous']``)
         specifies mixed outcome types. Binary components in multivariate
         outcomes follow the multivariate probit BART formulation of [4]_.
+    trials
+        Required for ``outcome_type='binomial'`` and unavailable otherwise.
+        A nonempty vector of positive integer trial counts, one per predictor
+        column (or dataframe row). Set all counts to one for Bernoulli
+        regression with a logit link. Predictions are per trial.
     sparse
         A `SparseConfig` for the sparsity-inducing variable selection prior of
         [1]_. Disabled by default; pass a `SparseConfig` to enable it.
@@ -787,7 +806,8 @@ class Bart(Module):
         The numerator in the expression that determines the prior standard
         deviation of leaves. If not specified, default to ``(max(y_train) -
         min(y_train)) / 2`` (or 1 if `y_train` has less than two elements) for
-        continuous regression, and 3 for binary regression. For multivariate
+        continuous regression, 3 for binary regression and
+        :math:`12/\sqrt{2\pi}` for binomial regression. For multivariate
         regression, the range is computed per component. For mixed outcome
         types, each component uses the default for its type.
     sigma_mu_df
@@ -809,6 +829,8 @@ class Bart(Module):
         a scalar (broadcast to all components) or a `(k,)` vector. If not
         specified, it is set to the per-component mean of `y_train`. For mixed
         outcome types, each component uses the default for its type.
+        For binomial regression the default is the log ratio of total
+        successes to total failures, replacing a zero count by one.
     error_scale
         Coefficients that rescale the error standard deviation on each
         datapoint ("w" in BART3). Not specifying `error_scale` is equivalent to
@@ -882,8 +904,26 @@ class Bart(Module):
     run_mcmc_kw
         Additional arguments passed to `bartz.mcmcloop.run_mcmc`.
 
+    Raises
+    ------
+    ValueError
+        If `trials` is missing for a binomial fit, supplied for another
+        outcome type, or inconsistent with the observed successes.
+
     Notes
     -----
+    Binomial regression uses Pólya-Gamma augmentation. The forest stores
+    one predictor column per group. Each MCMC step draws a weight per trial
+    and pools the weights within groups. Split constraints count trials.
+    The binner uses the supplied columns, so grouping can change cutpoints.
+    Use `~bartz.prepcovars.GivenSplitsBinner` to preserve existing cutpoints.
+
+    Binomial fits require concrete counts for validation and allocation
+    before JAX compilation. The total trial count and the sampler's final
+    indexing stride must fit in a signed 32-bit integer. Multiple chains
+    are supported on a single data device. The leaf variance is fixed.
+    Leave `missing`, `error_scale`, `sigma_mu_df` and `sparse` at their defaults.
+
     On gpu, the leaves of the trees are stored in float16 (see the
     ``leaf_dtype`` argument of `bartz.mcmcstep.init`), which limits the
     signal-to-noise ratio of the fit to less than about 1000, a limit that
@@ -924,12 +964,10 @@ class Bart(Module):
     def __init__(
         self,
         x_train: Real[ArrayLike, 'p n'] | DataFrame,
-        y_train: Float32[ArrayLike, ' n']
-        | Float32[ArrayLike, 'k n']
-        | Series
-        | DataFrame,
+        y_train: Real[ArrayLike, ' n'] | Float32[ArrayLike, 'k n'] | Series | DataFrame,
         *,
         outcome_type: OutcomeType | str | Sequence[OutcomeType | str] = 'continuous',
+        trials: Real[ArrayLike, ' n'] | Series | None = None,
         sparse: SparseConfig = SparseConfig(enabled=False),
         varprob: Float[ArrayLike, ' p'] | None = None,
         binner: BinnerFactory = UniqueQuantileBinner,
@@ -972,8 +1010,32 @@ class Bart(Module):
         # check data and put it in the right format
         x_train, x_train_fmt = _process_predictor_input(x_train)
         raise_if_nan(start_nan_check(x_train))
-        y_train = _process_response_input(y_train)
-        check_length(y_train, 'y_train', x_train, 'x_train')
+        counts = None
+        if outcome_type in ('binomial', OutcomeType.binomial):
+            counts = _process_binomial_input(
+                y_train,
+                trials,
+                x_train.shape[-1],
+                missing=missing is not None,
+                error_scale=error_scale is not None,
+                sparse=sparse.enabled,
+                sigma_mu_df=sigma_mu_df is not None,
+                num_data_devices=num_data_devices,
+            )
+            # A singleton data mesh would still mark group indices as sharded.
+            num_data_devices = None
+            if offset is None:
+                offset = counts.offset
+            if tau_num is None:
+                tau_num = LOGIT_TAU_NUM
+            # Store the negative scaled log odds as the Gaussian residual.
+            y_train = jnp.zeros(counts.trials.shape)
+        else:
+            if trials is not None:
+                msg = 'trials is only supported for binomial regression'
+                raise ValueError(msg)
+            y_train = _process_response_input(y_train)
+            check_length(y_train, 'y_train', x_train, 'x_train')
 
         if error_scale is not None:
             # `error_scale` is donated downstream as `init`'s `error_scale`, which
@@ -1039,6 +1101,7 @@ class Bart(Module):
             x_train,
             y_train,
             outcome_type=outcome_type,
+            counts=counts,
             offset=offset,
             error_scale=error_scale,
             missing=missing,
@@ -1080,6 +1143,10 @@ class Bart(Module):
         self._binner = binner_obj
         self._x_train_fmt = x_train_fmt
         self._device = device
+
+    @property
+    def _is_binomial(self) -> bool:
+        return isinstance(self._mcmc_state, AugmentedState)
 
     @forbid_x64
     def predict(
@@ -1137,6 +1204,11 @@ class Bart(Module):
 
         Notes
         -----
+        Binomial predictions are per trial. The latent function gives log
+        odds, ``mean_samples`` gives success probabilities and ``outcome_samples``
+        gives Bernoulli draws. As for binary outcomes, ``outcome_interval``
+        returns NaN.
+
         If the model splits datapoints across devices (`num_data_devices`),
         the test points and the returned predictions are split the same way.
         """
@@ -1151,8 +1223,12 @@ class Bart(Module):
             x_test, error_scale, basis=kind, setting=setting
         )
         x_test_is_train = isinstance(x_test, str) and x_test == 'train'
-        has_binary = self._mcmc_state.z is not None
-        nan_filled = kind is PredictKind.outcome_interval and has_binary
+        link: Link | None = None
+        if self._is_binomial:
+            link = 'logit'
+        elif self._mcmc_state.z is not None:
+            link = 'probit'
+        nan_filled = kind is PredictKind.outcome_interval and link is not None
 
         # use the predictions precomputed during the MCMC, if available
         if x_test_is_train and isinstance(self._main_trace, MainTraceWithTrainPred):
@@ -1162,7 +1238,7 @@ class Bart(Module):
                     self._main_trace,
                     error_scale=error_scale,
                     binary_indices=self._mcmc_state.binary_indices,
-                    has_binary=has_binary,
+                    link=link,
                     kind=kind,
                     level=level,
                 )
@@ -1184,7 +1260,7 @@ class Bart(Module):
                     x_test,
                     error_scale=error_scale,
                     binary_indices=self._mcmc_state.binary_indices,
-                    has_binary=has_binary,
+                    link=link,
                     kind=kind,
                     level=level,
                     # the test points are sharded over the mesh 'data' axis (when
@@ -1203,10 +1279,7 @@ class Bart(Module):
     def score(
         self,
         x_test: Real[ArrayLike, 'p m'] | DataFrame | Literal['train'],
-        truth: Float32[ArrayLike, ' m']
-        | Float32[ArrayLike, 'k m']
-        | Series
-        | DataFrame,
+        truth: Real[ArrayLike, ' m'] | Float32[ArrayLike, 'k m'] | Series | DataFrame,
         *,
         kind: ScoreKind | str,
         target: ScoreTarget | str = 'outcome',
@@ -1234,7 +1307,8 @@ class Bart(Module):
             training data.
         truth
             The true values of `target` at the test points, in the same format
-            as `y_train`. Missing values are not supported.
+            as `y_train`. Missing values are not supported. For a binomial
+            model, use individual trial outcomes (0 or 1).
         kind
             The score to compute. See `ScoreKind` for details.
         target
@@ -1281,7 +1355,10 @@ class Bart(Module):
             check_length(error_scale, 'error_scale', latent, 'x_test')
 
         # parse `truth`
-        truth = _process_response_input(truth)
+        if self._is_binomial:
+            truth = process_binomial_truth(truth)
+        else:
+            truth = _process_response_input(truth)
         if truth.shape != tuple(test_shape):
             msg = f'`truth` has shape {truth.shape}, expected {tuple(test_shape)}.'
             raise ValueError(msg)
@@ -1290,6 +1367,8 @@ class Bart(Module):
         # `error_scale` is the array of the model, already in place, which
         # must not be donated.
         truth = self._device_put_test_array(truth)
+        if self._is_binomial:
+            return score_binomial(latent, truth, kind=kind)
         x_test_is_train = isinstance(x_test, str) and x_test == 'train'
         if error_scale is not None and not x_test_is_train:
             error_scale = self._device_put_test_array(error_scale)
@@ -1315,7 +1394,10 @@ class Bart(Module):
         self, kind: ScoreKind, target: ScoreTarget, level: FloatLike | None
     ) -> Float[Array, ''] | None:
         """Raise if `kind` does not apply to the model or `target`, and check `level`."""
-        has_binary = self._mcmc_state.z is not None
+        if self._is_binomial and kind not in (ScoreKind.logloss, ScoreKind.brier):
+            msg = "binomial outcomes support only kind='logloss' or 'brier'"
+            raise ValueError(msg)
+        has_binary = self._is_binomial or self._mcmc_state.z is not None
         all_binary = has_binary and self._mcmc_state.binary_indices is None
         univariate = self._mcmc_state.y.ndim == 1
         outcome = target is ScoreTarget.outcome
@@ -1521,7 +1603,8 @@ class Bart(Module):
         ------
         ValueError
              If `only_continuous` is `True` but the model has only binary
-             outcomes, so there is no continuous submatrix to return.
+             outcomes, or for binomial outcomes, which have no latent
+             Gaussian error precision.
 
         Notes
         -----
@@ -1533,6 +1616,9 @@ class Bart(Module):
         that would have to be divided by a squared error scale to get the
         precision on a given datapoint.
         """
+        if self._is_binomial:
+            msg = 'A binomial model has no latent Gaussian error precision.'
+            raise ValueError(msg)
         binary_indices = self._mcmc_state.binary_indices
         if (
             only_continuous
@@ -1569,7 +1655,7 @@ class Bart(Module):
 
         Returns
         -------
-        Posterior samples (or single estimate) of the error standard deviation; NaN for binary outcomes.
+        Error standard deviation samples or estimate, NaN for binary and binomial outcomes.
 
         Notes
         -----
@@ -1582,7 +1668,7 @@ class Bart(Module):
             return get_error_sdev(
                 self._main_trace,
                 self._mcmc_state.binary_indices,
-                has_binary=self._mcmc_state.z is not None,
+                has_binary=self._is_binomial or self._mcmc_state.z is not None,
                 mean=mean,
             )
 
@@ -1956,6 +2042,37 @@ def any_nan(x: Float[Array, '*shape']) -> Bool[Array, '']:
     return jnp.isnan(jnp.sum(jnp.abs(x), dtype=jnp.float32))
 
 
+def _process_binomial_input(
+    y_train: Real[ArrayLike, ' n'] | Float32[ArrayLike, 'k n'] | Series | DataFrame,
+    trials: Real[ArrayLike, ' n'] | Series | None,
+    n: int,
+    *,
+    missing: bool,
+    error_scale: bool,
+    sparse: bool,
+    sigma_mu_df: bool,
+    num_data_devices: int | None,
+) -> BinomialCounts:
+    """Check grouped counts on the host before any float32 conversion."""
+    if trials is None:
+        msg = 'binomial regression requires trials'
+        raise ValueError(msg)
+    if missing or error_scale:
+        msg = 'binomial regression does not support missing or error_scale'
+        raise ValueError(msg)
+    if sparse or sigma_mu_df:
+        msg = 'binomial regression does not support sparse or sigma_mu_df'
+        raise ValueError(msg)
+    if num_data_devices not in (None, 1):
+        msg = 'binomial regression requires one data device'
+        raise ValueError(msg)
+    if isinstance(y_train, (Series, DataFrame)):
+        y_train = y_train.to_numpy()
+    if isinstance(trials, Series):
+        trials = trials.to_numpy()
+    return binomial_counts(y_train, trials, n)
+
+
 def _process_response_input(
     arr: Shaped[ArrayLike, ' n'] | Shaped[ArrayLike, 'k n'] | Series | DataFrame,
     /,
@@ -2025,6 +2142,9 @@ def _check_type_settings(
     # standardize outcome_type to OutcomeType or tuple[OutcomeType, ...]
     if isinstance(outcome_type, Sequence) and not isinstance(outcome_type, str):
         outcome_type = tuple(OutcomeType(t) for t in outcome_type)
+        if OutcomeType.binomial in outcome_type:
+            msg = 'binomial regression requires a single univariate outcome'
+            raise ValueError(msg)
         num_types = len(outcome_type)
         if len(set(outcome_type)) == 1:
             outcome_type = outcome_type[0]
@@ -2189,13 +2309,15 @@ def _process_error_variance_settings(
     error_scale: Float32[Array, ' n'] | Float32[Array, 'k n'] | None,
 ) -> Wishart | None:
     """Build the error precision prior from the user settings."""
-    if outcome_type is OutcomeType.binary:
+    if outcome_type in (OutcomeType.binary, OutcomeType.binomial):
         if not isinstance(sigma_scale, str) or not isinstance(sigma_init, str):
             msg = (
-                'Do not set `sigma_scale` or `sigma_init` for binary regression, '
-                'they are ignored'
+                'Do not set `sigma_scale` or `sigma_init` for '
+                f'{outcome_type.value} regression, they are ignored'
             )
             raise ValueError(msg)
+        if outcome_type is OutcomeType.binomial:
+            return Wishart(0.0, 0.0, 1.0)
         return None
 
     *kdims, _ = y_train.shape  # () or (k,)
@@ -2303,12 +2425,38 @@ def make_error_cov_prior(
     return cls.from_inv_wishart_marginal_nu(marginal_nu, rate, value)
 
 
+def _check_binomial_init_kw(init_kw: Mapping[str, Any]) -> None:
+    """Protect the fixed Gaussian working model used in augmentation."""
+    reserved = {
+        'X',
+        'y',
+        'outcome_type',
+        'missing',
+        'error_scale',
+        'error_cov_inv',
+        'sum_trees_prior_cov_inv',
+        'mesh',
+        'theta',
+        'rho',
+        'a',
+        'b',
+        'sparse_on_at',
+    }
+    if conflicts := reserved.intersection(init_kw):
+        msg = f'binomial regression does not support overriding {sorted(conflicts)}'
+        raise ValueError(msg)
+    if jnp.dtype(init_kw.get('resid_dtype', jnp.float32)) != jnp.float32:
+        msg = 'binomial regression requires float32 residuals'
+        raise ValueError(msg)
+
+
 def _setup_mcmc(
     mcmc_key: Key[Array, ''],
     x_train: Real[Array, 'p n'],
     y_train: Float32[Array, ' n'] | Float32[Array, 'k n'],
     *,
     outcome_type: OutcomeType | tuple[OutcomeType, ...],
+    counts: BinomialCounts | None,
     offset: Float32[Array, ''] | Float32[Array, ' k'],
     error_scale: Float[Array, ' n'] | Float[Array, 'k n'] | None,
     missing: Bool[Array, ' n'] | Bool[Array, 'k n'] | None,
@@ -2357,9 +2505,17 @@ def _setup_mcmc(
         **device_kw,
     )
 
+    if counts is not None:
+        _check_binomial_init_kw(init_kw)
+        # Augmentation supplies the working response and precision at each step.
+        kw = dict(kw, outcome_type=OutcomeType.continuous, min_points_per_leaf=5)
     kw = dict(kw, **init_kw)
 
     state = init(**kw)
+    if counts is not None:
+        state = augment(binomial_state(state, counts), 'logit')
+        if state.config.mesh is not None:
+            state = shard_state(state)
 
     # put state and mcmc key on device if requested explicitly by the user
     if device is not None:
@@ -2404,6 +2560,11 @@ def _run_mcmc(
         inner_loop_length=printevery,
         callback=CallbackTuple(callbacks),
     )
+    if isinstance(mcmc_state, AugmentedState):
+        if 'step' in run_mcmc_kw:
+            msg = 'binomial regression requires the Pólya-Gamma step'
+            raise ValueError(msg)
+        kw = dict(**kw, step=step_augmented)
     if precompute_predict_train:
         kw = dict(**kw, main_trace_type=MainTraceWithTrainPred)
     kw = dict(kw, **run_mcmc_kw)
@@ -2907,7 +3068,7 @@ def predict_latent(
     return evaluate_trace(x, trace, flatten_chains=True, test_points=test_points)
 
 
-@jit(static_argnames=('has_binary', 'kind', 'test_points'))
+@jit(static_argnames=('link', 'kind', 'test_points'))
 def predict(
     key: Key[Array, ''] | None,
     trace: MainTrace,
@@ -2915,7 +3076,7 @@ def predict(
     *,
     error_scale: Float[Array, ' m'] | Float[Array, 'k m'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
-    has_binary: bool,
+    link: Link | None,
     kind: PredictKind,
     level: FloatLike | None,
     test_points: Literal['none', 'autobatch', 'shard_and_autobatch'],
@@ -2929,20 +3090,20 @@ def predict(
         latent,
         error_scale=error_scale,
         binary_indices=binary_indices,
-        has_binary=has_binary,
+        link=link,
         kind=kind,
         level=level,
     )
 
 
-@jit(static_argnames=('has_binary', 'kind'))
+@jit(static_argnames=('link', 'kind'))
 def predict_train(
     key: Key[Array, ''] | None,
     trace: MainTraceWithTrainPred,
     *,
     error_scale: Float[Array, ' n'] | Float[Array, 'k n'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
-    has_binary: bool,
+    link: Link | None,
     kind: PredictKind,
     level: FloatLike | None,
 ) -> Prediction:
@@ -2954,7 +3115,7 @@ def predict_train(
         latent,
         error_scale=error_scale,
         binary_indices=binary_indices,
-        has_binary=has_binary,
+        link=link,
         kind=kind,
         level=level,
     )
@@ -2967,28 +3128,31 @@ def _predict_from_latent(
     *,
     error_scale: Float[Array, ' m'] | Float[Array, 'k m'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
-    has_binary: bool,
+    link: Link | None,
     kind: PredictKind,
     level: FloatLike | None,
 ) -> Prediction:
     """Turn the sum-of-trees `latent` samples into the requested prediction kind."""
     if kind is PredictKind.outcome_samples:
         assert key is not None
-        out = sample_outcome(
-            key,
-            trace,
-            latent,
-            error_scale=error_scale,
-            binary_indices=binary_indices,
-            has_binary=has_binary,
-        )
+        if link == 'logit':
+            out = random.bernoulli(key, sigmoid(latent)).astype(latent.dtype)
+        else:
+            out = sample_outcome(
+                key,
+                trace,
+                latent,
+                error_scale=error_scale,
+                binary_indices=binary_indices,
+                has_binary=link is not None,
+            )
     else:
         out = summarize_latent(
             latent,
             trace.error_cov_inv,
             error_scale=error_scale,
             binary_indices=binary_indices,
-            has_binary=has_binary,
+            link=link,
             kind=kind,
             level=level,
         )
@@ -3016,7 +3180,7 @@ def summarize_latent(
     *,
     error_scale: Float[Array, ' m'] | Float[Array, 'k m'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
-    has_binary: bool,
+    link: Link | None,
     kind: PredictKind,
     level: FloatLike | None,
 ) -> Prediction:
@@ -3027,14 +3191,17 @@ def summarize_latent(
         latent = latent[:, None, :]
     ndpost, k, m = latent.shape
     w = jnp.broadcast_to(1.0 if error_scale is None else error_scale, (k, m))
-    binary = binary_mask(k, binary_indices, has_binary)
+    binary = binary_mask(k, binary_indices, link is not None)
 
     # covariance of the latent error, before scaling it by `w`, with unit
     # variance for binary components
     cov = inv_via_chol_with_gersh(error_cov_inv.reshape(ndpost, k, k))
 
     sdev = latent_sdev(cov, w)
-    mean_samples = conditional_mean(latent, sdev, binary)
+    if link == 'logit':
+        mean_samples = sigmoid(latent)
+    else:
+        mean_samples = conditional_mean(latent, sdev, binary)
 
     if kind in LATENT_PREDICTIONS:
         out = summarize_samples(kind, latent, level)
@@ -3274,6 +3441,38 @@ def sample_outcome(
         outcome = jnp.where(outcome > 0, 1.0, 0.0)
 
     return outcome
+
+
+def process_binomial_truth(
+    truth: Real[ArrayLike, ' m'] | Float32[ArrayLike, 'k m'] | Series | DataFrame,
+) -> Float32[Array, ' m']:
+    """Check individual outcomes before narrowing their dtype."""
+    if isinstance(truth, (Series, DataFrame)):
+        truth = truth.to_numpy()
+    if not isinstance(truth, Array):
+        truth = asarray(truth)
+    msg = 'Binomial `truth` must be a vector of individual outcomes (0 or 1).'
+    if truth.ndim != 1 or truth.dtype.kind not in 'biuf':
+        raise ValueError(msg)
+    invalid = ((truth != 0) & (truth != 1)).any()
+    if jit_active():
+        truth = error_if(truth, invalid, msg)
+    elif invalid:
+        raise ValueError(msg)
+    return jnp.array(truth, jnp.float32, copy=True)
+
+
+@jit(static_argnames='kind')
+def score_binomial(
+    latent: Float32[Array, 'ndpost m'], truth: Float32[Array, ' m'], *, kind: ScoreKind
+) -> Float32[Array, '']:
+    """Score the per-trial posterior predictive probabilities."""
+    if kind is ScoreKind.logloss:
+        loglik = log_sigmoid((2 * truth - 1) * latent)
+        return -logmeanexp(loglik, axis=0).mean()
+    else:
+        assert kind is ScoreKind.brier
+        return jnp.square(sigmoid(latent).mean(0) - truth).mean()
 
 
 def score_basis(kind: ScoreKind, target: ScoreTarget) -> PredictKind:
